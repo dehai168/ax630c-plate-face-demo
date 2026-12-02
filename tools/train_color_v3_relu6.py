@@ -125,9 +125,17 @@ class PlateColorDS(Dataset):
             if np.random.rand() < 0.5:
                 img = cv2.flip(img, 1)
             if np.random.rand() < 0.7:
-                alpha = np.random.uniform(0.75, 1.25)
-                beta = np.random.uniform(-18, 18)
+                # Dark-blue / shadow augmentation for blue plates (label==0) to prevent blue->black confusion
+                if self.labels[i] == 0 and np.random.rand() < 0.35:
+                    alpha = np.random.uniform(0.32, 0.62)
+                    beta = np.random.uniform(-12, 6)
+                else:
+                    alpha = np.random.uniform(0.75, 1.25)
+                    beta = np.random.uniform(-18, 18)
                 img = np.clip(img.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
+                if self.labels[i] == 0 and np.random.rand() < 0.30:
+                    grad = np.linspace(np.random.uniform(0.35, 0.75), 1.0, img.shape[1], dtype=np.float32)[None, :, None]
+                    img = np.clip(img.astype(np.float32) * grad, 0, 255).astype(np.uint8)
             if np.random.rand() < 0.4:
                 dx = np.random.randint(-4, 5)
                 dy = np.random.randint(-4, 5)
