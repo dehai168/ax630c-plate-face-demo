@@ -64,27 +64,31 @@ def main():
     if not os.path.exists(GEN_DIR):
         run(f"git clone --depth 1 https://github.com/Pengfei8324/chinese_license_plate_generator.git {GEN_DIR}")
 
+    real_tar = find_file("v26_color5_pack.tar")
     real_dir = os.path.join(WORK_DIR, "real")
     synth_dir = os.path.join(WORK_DIR, "synth_ga36")
     os.makedirs(real_dir, exist_ok=True)
     if not os.path.exists(os.path.join(real_dir, "manifest.json")):
-        real_tar = find_file("v26_color5_pack.tar")
         run(f'tar -xf "{real_tar}" -C "{real_dir}"')
 
-    # 1. Generate GA36 synthetic dataset
-    run(
-        f'python3 "{REPO_DIR}/tools/gen_synth_plates_v28.py" '
-        f'--gen_dir "{GEN_DIR}" --out_dir "{synth_dir}" --per_prov 120 --n_repeat 1500 --n_double 1200'
-    )
+    # 1. Generate GA36 synthetic dataset (if not already generated)
+    if not os.path.exists(os.path.join(synth_dir, "synth_manifest.json")):
+        run(
+            f'python3 "{REPO_DIR}/tools/gen_synth_plates_v28.py" '
+            f'--gen_dir "{GEN_DIR}" --out_dir "{synth_dir}" --per_prov 120 --n_repeat 1500 --n_double 1200'
+        )
 
-    # 2. Fine-tune OCR from v2.7 plate_rec_finetune.onnx
+    # 2. Fine-tune OCR from v2.7 plate_rec_finetune.onnx (or reuse if SKIP_REC=1)
     out_rec_onnx = os.path.join(WORK_DIR, "plate_rec_v28.onnx")
-    run(
-        f'python3 "{REPO_DIR}/tools/train_rec_v27.py" '
-        f'--base_onnx "{REPO_DIR}/models/onnx/plate_rec_finetune.onnx" '
-        f'--real_dir "{real_dir}" --synth_dir "{synth_dir}" '
-        f'--out_onnx "{out_rec_onnx}" --epochs 10 --batch_size 128 --lr 4e-5'
-    )
+    if os.environ.get("SKIP_REC", "0") == "1" and os.path.exists(out_rec_onnx):
+        print("Reusing existing", out_rec_onnx, flush=True)
+    else:
+        run(
+            f'python3 "{REPO_DIR}/tools/train_rec_v27.py" '
+            f'--base_onnx "{REPO_DIR}/models/onnx/plate_rec_finetune.onnx" '
+            f'--real_dir "{real_dir}" --synth_dir "{synth_dir}" '
+            f'--out_onnx "{out_rec_onnx}" --epochs 10 --batch_size 128 --lr 4e-5'
+        )
     shutil.copy2(out_rec_onnx, os.path.join(V28_DRIVE, "plate_rec_v28.onnx"))
 
     # 3. Retrain ColorV3-ReLU6 with dark-blue augmentation
@@ -92,9 +96,9 @@ def main():
     os.makedirs(out_col_dir, exist_ok=True)
     run(
         f'python3 "{REPO_DIR}/tools/train_color_v3_relu6.py" '
-        f'--data_dir "{real_dir}" --out_dir "{out_col_dir}"'
+        f'--pack "{real_tar}" --out-dir "{out_col_dir}"'
     )
-    out_col_onnx = os.path.join(out_col_dir, "color_v3_relu6_qat.onnx")
+    out_col_onnx = os.path.join(out_col_dir, "plate_color_v3_relu6.onnx")
     shutil.copy2(out_col_onnx, os.path.join(V28_DRIVE, "plate_color5_v28.onnx"))
 
     # 4. Prepare calibration tars & unpack Pulsar2 8.0 Lite
