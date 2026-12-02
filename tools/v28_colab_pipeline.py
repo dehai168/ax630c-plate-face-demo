@@ -65,17 +65,23 @@ def main():
         run(f"git clone --depth 1 https://github.com/Pengfei8324/chinese_license_plate_generator.git {GEN_DIR}")
 
     real_tar = find_file("v26_color5_pack.tar")
+    cbl_cands = glob.glob("/content/drive/MyDrive/**/cblprd_v28_pack.tar", recursive=True)
+    cbl_tar = cbl_cands[0] if cbl_cands else ""
     real_dir = os.path.join(WORK_DIR, "real")
+    cbl_dir = os.path.join(WORK_DIR, "cblprd")
     synth_dir = os.path.join(WORK_DIR, "synth_ga36")
     os.makedirs(real_dir, exist_ok=True)
     if not os.path.exists(os.path.join(real_dir, "manifest.json")):
         run(f'tar -xf "{real_tar}" -C "{real_dir}"')
+    if cbl_tar and not os.path.exists(os.path.join(cbl_dir, "manifest.json")):
+        os.makedirs(cbl_dir, exist_ok=True)
+        run(f'tar -xf "{cbl_tar}" -C "{cbl_dir}"')
 
     # 1. Generate GA36 synthetic dataset (if not already generated)
     if not os.path.exists(os.path.join(synth_dir, "synth_manifest.json")):
         run(
             f'python3 "{REPO_DIR}/tools/gen_synth_plates_v28.py" '
-            f'--gen_dir "{GEN_DIR}" --out_dir "{synth_dir}" --per_prov 120 --n_repeat 1500 --n_double 1200'
+            f'--gen_dir "{GEN_DIR}" --out_dir "{synth_dir}" --per_prov 80 --n_repeat 1500 --n_double 600'
         )
 
     # 2. Fine-tune OCR from v2.7 plate_rec_finetune.onnx (or reuse if SKIP_REC=1)
@@ -83,20 +89,22 @@ def main():
     if os.environ.get("SKIP_REC", "0") == "1" and os.path.exists(out_rec_onnx):
         print("Reusing existing", out_rec_onnx, flush=True)
     else:
+        ex_arg = f'--extra_real_dir "{cbl_dir}" ' if cbl_tar else ""
         run(
             f'python3 "{REPO_DIR}/tools/train_rec_v27.py" '
             f'--base_onnx "{REPO_DIR}/models/onnx/plate_rec_finetune.onnx" '
-            f'--real_dir "{real_dir}" --synth_dir "{synth_dir}" '
+            f'--real_dir "{real_dir}" {ex_arg}--synth_dir "{synth_dir}" '
             f'--out_onnx "{out_rec_onnx}" --epochs 10 --batch_size 128 --lr 4e-5'
         )
     shutil.copy2(out_rec_onnx, os.path.join(V28_DRIVE, "plate_rec_v28.onnx"))
 
-    # 3. Retrain ColorV3-ReLU6 with dark-blue augmentation
+    # 3. Retrain ColorV3-ReLU6 with dark-blue augmentation (+ CBLPRD extra pack)
     out_col_dir = os.path.join(WORK_DIR, "color_v28")
     os.makedirs(out_col_dir, exist_ok=True)
+    ex_col = f'--extra-pack "{cbl_tar}" ' if cbl_tar else ""
     run(
         f'python3 "{REPO_DIR}/tools/train_color_v3_relu6.py" '
-        f'--pack "{real_tar}" --out-dir "{out_col_dir}"'
+        f'--pack "{real_tar}" {ex_col}--out-dir "{out_col_dir}"'
     )
     out_col_onnx = os.path.join(out_col_dir, "plate_color_v3_relu6.onnx")
     shutil.copy2(out_col_onnx, os.path.join(V28_DRIVE, "plate_color5_v28.onnx"))

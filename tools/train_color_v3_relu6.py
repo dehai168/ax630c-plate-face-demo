@@ -163,6 +163,29 @@ def load_pack(pack_tar: str):
     return data, manifest
 
 
+def mix_extra_pack(data, extra_pack, max_samples=6000):
+    if not extra_pack or not os.path.exists(extra_pack):
+        return
+    ex_cnt = 0
+    with tarfile.open(extra_pack, "r:*") as tf:
+        man = json.load(tf.extractfile("manifest.json"))
+        for s in man["samples"]:
+            if s.get("split") != "train":
+                continue
+            buf = np.frombuffer(tf.extractfile(s["path"]).read(), np.uint8)
+            im = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            if im is None:
+                continue
+            if im.shape[:2] != (96, 96):
+                im = cv2.resize(im, (96, 96))
+            data["train"][0].append(im)
+            data["train"][1].append(int(s["label"]))
+            ex_cnt += 1
+            if ex_cnt >= max_samples:
+                break
+    print(f"Mixed {ex_cnt} extra train samples from {extra_pack}", flush=True)
+
+
 @torch.no_grad()
 def evaluate(model, loader, device, qat=False):
     model.eval()
@@ -186,6 +209,7 @@ def evaluate(model, loader, device, qat=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pack", required=True, help="Path to v26_color5_pack.tar")
+    ap.add_argument("--extra-pack", default="", help="Optional extra pack tar (e.g. cblprd_v28_pack.tar)")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--epochs", type=int, default=35)
     ap.add_argument("--qat-epochs", type=int, default=10)
@@ -197,6 +221,7 @@ def main():
     print("Device:", device)
 
     data, manifest = load_pack(args.pack)
+    mix_extra_pack(data, args.extra_pack)
     for k in ("train", "val", "holdout"):
         print(f"Split {k}: {len(data[k][0])} imgs")
 

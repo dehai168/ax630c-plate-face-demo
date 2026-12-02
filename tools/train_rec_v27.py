@@ -154,6 +154,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base_onnx", required=True)
     ap.add_argument("--real_dir", required=True)
+    ap.add_argument("--extra_real_dir", default="")
     ap.add_argument("--synth_dir", required=True)
     ap.add_argument("--out_onnx", required=True)
     ap.add_argument("--epochs", type=int, default=15)
@@ -187,6 +188,26 @@ def main():
                     continue
             train_samples.append(rec)
 
+    # Load optional extra real dataset (e.g. CBLPRD-330k subset)
+    if args.extra_real_dir and os.path.exists(os.path.join(args.extra_real_dir, "manifest.json")):
+        ex_man = json.load(open(os.path.join(args.extra_real_dir, "manifest.json"), encoding="utf-8"))["samples"]
+        ex_tr = 0
+        for s in ex_man:
+            txt = (s.get("text") or "").strip()
+            ids = encode_text(txt)
+            if not ids:
+                continue
+            p = os.path.join(args.extra_real_dir, s["path"])
+            if not os.path.exists(p):
+                continue
+            rec = {"abs_path": p, "text": txt, "ids": ids, "is_double": (s.get("layer") == "double"), "src": "cblprd"}
+            if s.get("split") == "val":
+                val_samples.append(rec)
+            else:
+                train_samples.append(rec)
+                ex_tr += 1
+        print(f"Loaded extra_real_dir: train={ex_tr}", flush=True)
+
     # Load balanced synthetic samples
     syn_man = json.load(open(os.path.join(args.synth_dir, "synth_manifest.json"), encoding="utf-8"))
     for s in syn_man:
@@ -204,7 +225,7 @@ def main():
     for s in train_samples:
         c = prov_counts[s["text"][0]]
         w = 1.0 / min(max(1, c), 300)
-        if s["src"] == "real":
+        if s["src"] in ("real", "cblprd"):
             w *= 4.0
         weights.append(w)
 
