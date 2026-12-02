@@ -557,6 +557,34 @@ int main(int argc, char** argv) {
                             if (a.plate_geom && !plate_geometry_ok(d, pgeo)) continue;
                             pd.push_back(d);
                         }
+                        // v2.8: 全图 0 检出且原图较大时，启用 2x2 重叠切片兜底检测（救回超大图/极端宽高比小车牌）
+                        if (pd.empty() && std::max(W, H) >= 800) {
+                            int tw = std::max(320, (int)std::round(W * 0.60f));
+                            int th = std::max(240, (int)std::round(H * 0.60f));
+                            std::vector<cv::Rect> tiles = {
+                                {0, 0, tw, th},
+                                {std::max(0, W - tw), 0, tw, th},
+                                {0, std::max(0, H - th), tw, th},
+                                {std::max(0, W - tw), std::max(0, H - th), tw, th}
+                            };
+                            std::vector<Detection> tile_raw;
+                            for (auto& r : tiles) {
+                                auto rd = plate_det->detect(frame(r), a.plate_thr, a.nms);
+                                for (auto& d : rd) {
+                                    d.box.x += r.x; d.box.y += r.y;
+                                    for (auto& k : d.kps) { k.x += r.x; k.y += r.y; }
+                                    tile_raw.push_back(d);
+                                }
+                            }
+                            if (!tile_raw.empty()) {
+                                nms(tile_raw, a.nms);
+                                for (auto& d : tile_raw) {
+                                    if (d.score < a.plate_thr) continue;
+                                    if (a.plate_geom && !plate_geometry_ok(d, pgeo)) continue;
+                                    pd.push_back(d);
+                                }
+                            }
+                        }
                         for (auto& d : pd) {
                             ImgPlate item; item.det = d;
                             if (!a.rec.empty()) {

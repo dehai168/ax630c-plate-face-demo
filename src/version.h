@@ -1,2 +1,2 @@
 #pragma once
-#define PFD_VERSION "v2.7"
+#define PFD_VERSION "v2.8-dev"

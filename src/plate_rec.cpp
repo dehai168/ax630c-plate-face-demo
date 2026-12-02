@@ -261,10 +261,11 @@ static std::pair<std::string, float> decode_ctc_prefix_beam(const float* data, i
         float raw = log_add_exp(kv.second.pb, kv.second.pnb);
         float sc = raw;
         const auto& pf = kv.first;
-        // v2.7: 首字符合法性 + 7/8位长度先验 + 禁止双省份汉字 + 8位大型新能源末位约束
+        // v2.7/v2.8: 首字符合法性 + 7/8位长度先验 + 禁止双省份汉字 + 8位大型新能源末位约束 + 末位O/Q抑制
         if (!pf.empty() && !is_valid_first_tok(pf[0])) sc -= 6.0f;
-        if (pf.size() < 7 || pf.size() > 8) sc -= 4.0f;
+        if (pf.size() < 7 || pf.size() > 8) sc -= 7.5f;
         if (pf.size() >= 2 && is_prov_tok(pf[0]) && is_prov_tok(pf[1])) sc -= 6.0f;
+        if (pf.size() == 7 && pf[6] > 0 && pf[6] < kNumTokens && (kTokens[pf[6]][0] == 'O' || kTokens[pf[6]][0] == 'Q') && kTokens[pf[6]][1] == '\0') sc -= 3.5f;
         if (pf.size() == 8 && is_digit_tok(pf[2]) && !is_large_ne_end_tok(pf[7])) {
             sc -= 5.0f;
         }
@@ -356,10 +357,15 @@ PlateRecResult PlateRecognizer::recognize(const cv::Mat& frame, const std::vecto
     r.rectified = rectify(frame, kps, cfg.expand_x, cfg.expand_y);
     if (r.rectified.empty()) return r;
     r.det_layer = layer; r.layer = layer;
+    float rect_ar = (float)r.rectified.cols / std::max(1, r.rectified.rows);
+    // v2.8: 检测器判双层但拉正框呈明显单层长条(ar>2.35，如部分单层挂车/教练车) -> 按单层起步
+    if (layer == 1 && rect_ar > 2.35f) {
+        r.layer = 0; r.layer_overridden = true;
+    }
     double tcls = 0;
     float pre_conf = 0.f;
     // ---- v2.1: 检测器判双层时，先按拉正后整块车牌分类颜色，只有允许双层的颜色才按双层切分拼接 ----
-    if (layer == 1 && cfg.layer_by_color) {
+    if (r.layer == 1 && cfg.layer_by_color) {
         Timer tc;
         classify_color(r.rectified, r.pre_color, pre_conf);
         tcls += tc.lap();
@@ -380,9 +386,8 @@ PlateRecResult PlateRecognizer::recognize(const cv::Mat& frame, const std::vecto
         auto fmt_score = [&](const std::string& t) { return strict_plate_format(t, cfg.max_serial_letters) ? 2 : (check_format(t) ? 1 : 0); };
         auto is_dbl_color = [&](int c) { return std::find(cfg.double_colors.begin(), cfg.double_colors.end(), c) != cfg.double_colors.end(); };
         int cur_fs = fmt_score(r.text);
-        float rect_ar = (float)r.rectified.cols / std::max(1, r.rectified.rows);
-        // v2.7: 检测器判双层且外框呈双层方牌比例(ar<2.4)、双层识别已合法时，不翻回单层
-        bool lock_double = (layer == 1 && r.layer == 1 && cur_fs >= 1 && rect_ar < 2.4f);
+        // v2.7/v2.8: 检测器判双层且外框呈双层方牌比例(ar<=2.35)、双层识别已合法(或7~8位)时，不翻回单层
+        bool lock_double = (layer == 1 && r.layer == 1 && rect_ar <= 2.35f && (cur_fs >= 1 || utf8_len(r.text) >= 7));
         bool confident = (cur_fs == 2 && r.conf >= cfg.dual_hyp_conf) || lock_double;
         if (!confident) {
             int other = -1;
