@@ -19,7 +19,21 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from onnx2torch import convert
+from onnx2torch.node_converters.reshape import OnnxReshape
 from torch.utils.data import DataLoader, Dataset
+
+# Allow batch > 1 on ShuffleNetV2 Reshape nodes that hardcode N=1 in ONNX
+_orig_do_reshape = OnnxReshape._do_reshape
+
+
+def _patched_do_reshape(input_tensor, shape):
+    if shape.numel() >= 2 and shape[0].item() == 1 and input_tensor.shape[0] != 1:
+        shape = shape.clone()
+        shape[0] = input_tensor.shape[0]
+    return _orig_do_reshape(input_tensor, shape)
+
+
+OnnxReshape._do_reshape = staticmethod(_patched_do_reshape)
 
 ANCHORS = [
     [(4.0, 5.0), (8.0, 10.0), (13.0, 16.0)],       # stride 8
