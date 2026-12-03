@@ -91,9 +91,13 @@ def build_merged_extra_rec(cbl_dir, v29_rec_dir, v26_dir, out_dir):
         if not os.path.exists(mpath):
             return
         with open(mpath, "r", encoding="utf-8") as f:
-            items = json.load(f)
+            raw = json.load(f)
+        items = raw.get("samples", raw) if isinstance(raw, dict) else raw
         for idx, it in enumerate(items):
-            src_img = os.path.join(src_dir, it["image"])
+            rel = it.get("path") or it.get("image") or ""
+            if not rel:
+                continue
+            src_img = os.path.join(src_dir, rel)
             if not os.path.exists(src_img):
                 continue
             dst_rel = f"imgs/{prefix}_{idx}.jpg"
@@ -101,8 +105,12 @@ def build_merged_extra_rec(cbl_dir, v29_rec_dir, v26_dir, out_dir):
             if not os.path.exists(dst_img):
                 shutil.copy2(src_img, dst_img)
             rep = repeat_fn(it) if repeat_fn else 1
+            if rep <= 0:
+                continue
             rec = dict(it)
-            rec["image"] = dst_rel
+            rec["path"] = dst_rel
+            rec.pop("image", None)
+            rec.setdefault("split", "train")
             for _ in range(rep):
                 merged.append(rec)
 
@@ -112,7 +120,7 @@ def build_merged_extra_rec(cbl_dir, v29_rec_dir, v26_dir, out_dir):
     add_pack(v26_dir, "v26pol", lambda it: 3 if "警" in (it.get("text") or "") else 0)
 
     with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(merged, f, ensure_ascii=False)
+        json.dump({"samples": merged}, f, ensure_ascii=False)
     print(f"Merged extra_real_dir: {len(merged)} samples", flush=True)
 
 
@@ -146,7 +154,9 @@ def main():
 
     # 1. Fine-tune plate_det_y5fu_384x640 -> plate_det_v29.onnx
     out_det_onnx = os.path.join(WORK_DIR, "plate_det_v29.onnx")
-    if os.environ.get("SKIP_DET", "0") != "1":
+    if os.environ.get("SKIP_DET", "0") == "1" or os.path.exists(out_det_onnx):
+        print("Reusing existing", out_det_onnx, flush=True)
+    else:
         run(
             f'python3 "{REPO_DIR}/tools/train_det_v29.py" '
             f'--base_onnx "{REPO_DIR}/models/onnx/plate_det_y5fu_384x640.onnx" '
