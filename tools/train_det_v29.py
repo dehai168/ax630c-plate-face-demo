@@ -187,7 +187,6 @@ def compute_loss(preds, targets, device):
             t_g[:, 6:14] /= stride
 
             # match anchors: [3, nt]
-            r_wh = t_g[:, None, 4:6] / anchors_grid[:, None, :]  # [nt, 3, 2] -> wait: [3, nt, 2]
             r_wh = t_g[None, :, 4:6] / anchors_grid[:, None, :]
             j = torch.max(r_wh, 1.0 / r_wh.clamp(min=1e-4)).max(2)[0] < 4.0  # [3, nt]
 
