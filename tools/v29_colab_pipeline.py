@@ -118,7 +118,7 @@ def build_merged_extra_rec(cbl_dir, v29_rec_dir, v26_dir, out_dir):
 
 def main():
     t0 = time.time()
-    run("pip -q install onnx onnxruntime onnx2torch opencv-python-headless")
+    run("pip -q install onnx onnxruntime onnx2torch onnxscript opencv-python-headless")
     if not os.path.exists(REPO_DIR):
         run(f"git clone -b v2.9-dev https://github.com/dehai168/ax630c-plate-face-demo.git {REPO_DIR}")
     else:

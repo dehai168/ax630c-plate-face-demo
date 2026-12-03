@@ -378,6 +378,7 @@ def main():
         output_names=["p8", "p16", "p32"],
         opset_version=13,
         do_constant_folding=True,
+        dynamo=False,
     )
     # Verify ONNX vs PyTorch parity
     sess = ort.InferenceSession(a.out_onnx, providers=["CPUExecutionProvider"])
