@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.8 (2026-12-03，CBLPRD-330k + GA36 均衡微调 + 暗光蓝牌 ColorV3 + C++ 切片兜底，AX630C 实板验收通过)
+- **Step 1：C++ 解码、双层锁定与切片兜底**：
+  - `src/plate_rec.cpp` / `src/plate_rec.h`：`prefix_beam_width` 扩至 `32`，缺位长度惩罚升至 `-7.5`，新增 7 位末位 `O/Q` 抑制（`-3.5`），单层长条纠偏（`ar > 2.35`）与双层方牌锁定（`ar <= 2.35`）。
+  - `src/main.cpp`：`--image_list` 模式下全图 0 检出时自动触发 `2×2` 重叠切片兜底（救回竖屏/超大图小车牌 `豫A39081D`）。
+- **Step 2：`CBLPRD-330k` 精选 + 国标 GA36 合成 + 暗光蓝牌增强微调**：
+  - 新增 `tools/pack_cblprd_v28.py` 从 34 万张 `CBLPRD-330k_v1` 中精选 18,274 张均衡子集（31 省均衡、4,000 双层黄牌、2,500 大型新能源、澳/港/使/领黑牌、204 连续 4 连号及暗光蓝牌），与 Label Studio 实拍集及 `tools/gen_synth_plates_v28.py`（参考 `chinese_license_plate_generator` GA36 字库）混合微调 `plate_rec`（`val_exact` `76.06% → 92.16%`，非京省份 `65.24% → 92.68%`）。
+  - `tools/train_color_v3_relu6.py` 新增蓝牌暗光压暗/斜向阴影增强并混入 CBLPRD 数据重训，独立 holdout 达 `93.71%`（彻底修复 `晋A009PC` 深蓝判黑）。
+  - Pulsar2 8.0（`target_hardware=AX620E`，`compiler.check=1` PASS）编译出 `plate_rec_npu1/2.axmodel`（`a5abcc...` / `b40559...`）与 `plate_color5_npu1/2.axmodel`（`6ee448...` / `0feeca...`）。
+- **AX630C 实板验收（2026-12-03，`/opt/demo_v28_rc`，生产 `/opt/demo_v24` 未改动）**：
+  - 229 张人工标注测试集全量实测（对比 `v2.7`）：检出率 **`98.69% → 99.13%`**（227/229）、OCR 整牌率 **`93.01% → 96.94%`**（检出内 **`97.80%`**，纯省份错误降至 **`0` 例**）、颜色准确率 **`97.81% → 98.68%`**（检出内 **`99.56%`**）、三项全对 **`92.11% → 96.05%`**（检出内 **`96.90%`**）。
+  - 视频模式（`test_video.mp4` 60 帧冒烟）：`VID_RC=0`，平均算法 FPS **`9.06`**。
+
 ## v2.7 (2026-11-27，C++ 语法解码/双层锁定/原图直通 + 31 省均衡 OCR 微调，AX630C 实板验收通过)
 - **Phase 1：C++ 解码、规则与原图直通优化**：
   - **CTC Prefix Beam 语法先验**（`src/plate_rec.cpp` / `src/plate_rec.h`）：`prefix_top_k` 提至 6；在保留的 24 条 beam 终选阶段引入首字符合法性、7/8 位长度先验、禁止双省份汉字、以及 8 位大型新能源（第 3 位为数字）末位动力字母（`D/F` 等）约束，彻底消除 `D→0` 及其连带颜色误判。
