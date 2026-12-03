@@ -115,9 +115,9 @@ def build_merged_extra_rec(cbl_dir, v29_rec_dir, v26_dir, out_dir):
                 merged.append(rec)
 
     add_pack(cbl_dir, "cbl", lambda it: 1)
-    add_pack(v29_rec_dir, "v29", lambda it: 4)
-    # Also add police plates from v26_dir with 3x weight to fix trailing '警'
-    add_pack(v26_dir, "v26pol", lambda it: 3 if "警" in (it.get("text") or "") else 0)
+    add_pack(v29_rec_dir, "v29", lambda it: 2)
+    # Also add police plates from v26_dir with 2x weight to fix trailing '警' without biasing provinces
+    add_pack(v26_dir, "v26pol", lambda it: 2 if "警" in (it.get("text") or "") else 0)
 
     with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump({"samples": merged}, f, ensure_ascii=False)
@@ -154,14 +154,14 @@ def main():
 
     # 1. Fine-tune plate_det_y5fu_384x640 -> plate_det_v29.onnx
     out_det_onnx = os.path.join(WORK_DIR, "plate_det_v29.onnx")
-    if os.environ.get("SKIP_DET", "0") == "1" or os.path.exists(out_det_onnx):
+    if os.environ.get("SKIP_DET", "0") == "1" and os.path.exists(out_det_onnx):
         print("Reusing existing", out_det_onnx, flush=True)
     else:
         run(
             f'python3 "{REPO_DIR}/tools/train_det_v29.py" '
             f'--base_onnx "{REPO_DIR}/models/onnx/plate_det_y5fu_384x640.onnx" '
             f'--det_dir "{det_dir}" --out_onnx "{out_det_onnx}" '
-            f'--epochs 40 --batch_size 16 --lr 1.5e-4'
+            f'--epochs 25 --batch_size 16 --lr 4e-5'
         )
     shutil.copy2(out_det_onnx, os.path.join(V29_DRIVE, "plate_det_v29.onnx"))
 
@@ -174,12 +174,14 @@ def main():
     build_merged_extra_rec(cbl_dir, v29_rec_dir, real_dir, merged_extra_dir)
 
     out_rec_onnx = os.path.join(WORK_DIR, "plate_rec_v29.onnx")
-    if os.environ.get("SKIP_REC", "0") != "1":
+    if os.environ.get("SKIP_REC", "0") == "1" and os.path.exists(out_rec_onnx):
+        print("Reusing existing", out_rec_onnx, flush=True)
+    else:
         run(
             f'python3 "{REPO_DIR}/tools/train_rec_v27.py" '
             f'--base_onnx "{REPO_DIR}/models/onnx/plate_rec_finetune.onnx" '
             f'--real_dir "{real_dir}" --extra_real_dir "{merged_extra_dir}" --synth_dir "{synth_dir}" '
-            f'--out_onnx "{out_rec_onnx}" --epochs 10 --batch_size 128 --lr 3e-5'
+            f'--out_onnx "{out_rec_onnx}" --epochs 8 --batch_size 128 --lr 2e-5'
         )
     shutil.copy2(out_rec_onnx, os.path.join(V29_DRIVE, "plate_rec_v29.onnx"))
 
@@ -213,13 +215,14 @@ def main():
     # 4. Quantize plate_det_v29 & plate_rec_v29 for NPU1 & NPU2
     report = {"det_onnx_sha256": sha256(out_det_onnx), "rec_onnx_sha256": sha256(out_rec_onnx)}
     for npu in ("NPU1", "NPU2"):
-        # DET (RGB, default INT8 matching scripts/pulsar2_configs/plate_det_npu*.json)
+        # DET (RGB, U16 matching scripts/pulsar2_configs/plate_det_npu1_u16.json for sub-pixel keypoints)
         cfg_det = {
             "model_type": "ONNX", "target_hardware": "AX620E", "npu_mode": npu,
             "quant": {
                 "input_configs": [{"tensor_name": "images", "calibration_dataset": det_calib, "calibration_format": "Image",
                                    "calibration_size": -1, "calibration_mean": [0, 0, 0], "calibration_std": [255.0, 255.0, 255.0]}],
                 "calibration_method": "MinMax", "precision_analysis": True, "precision_analysis_method": "EndToEnd",
+                "layer_configs": [{"start_tensor_names": ["DEFAULT"], "end_tensor_names": ["DEFAULT"], "data_type": "U16"}],
             },
             "input_processors": [{"tensor_name": "images", "tensor_format": "RGB", "src_format": "RGB", "src_dtype": "U8", "src_layout": "NHWC"}],
             "compiler": {"check": 0},

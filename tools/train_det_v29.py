@@ -235,7 +235,7 @@ def compute_loss(preds, targets, device):
 
         lobj += bce_obj(p[..., 4], tobj) * BALANCE[lvl]
 
-    loss = 0.05 * lbox + 1.0 * lobj + 0.5 * lcls + 0.15 * lkpt
+    loss = 0.05 * lbox + 1.0 * lobj + 0.5 * lcls + 0.50 * lkpt
     return loss, torch.cat([lbox, lobj, lcls, lkpt, loss]).detach()
 
 
