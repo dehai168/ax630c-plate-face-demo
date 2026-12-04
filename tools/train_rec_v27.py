@@ -99,9 +99,28 @@ class PlateOCRDataset(Dataset):
         if bgr is None:
             bgr = np.full((48, 160, 3), 128, dtype=np.uint8)
         if self.augment:
-            alpha = random.uniform(0.8, 1.2)
-            beta = random.uniform(-15, 15)
+            alpha = random.uniform(0.75, 1.25)
+            beta = random.uniform(-20, 20)
             bgr = np.clip(bgr.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
+            bh, bw = bgr.shape[:2]
+            # v3.0: steep perspective/affine slant + motion blur + low-res downscale
+            if random.random() < 0.35 and bw >= 16 and bh >= 12:
+                dx = bw * random.uniform(-0.08, 0.08)
+                dy = bh * random.uniform(-0.10, 0.10)
+                src_p = np.float32([[0, 0], [bw - 1, 0], [bw - 1, bh - 1], [0, bh - 1]])
+                dst_p = np.float32([[max(0, dx), max(0, dy)], [min(bw - 1, bw - 1 + dx), max(0, -dy)],
+                                    [min(bw - 1, bw - 1 - dx), min(bh - 1, bh - 1 + dy)], [max(0, -dx), min(bh - 1, bh - 1 - dy)]])
+                M = cv2.getPerspectiveTransform(src_p, dst_p)
+                bgr = cv2.warpPerspective(bgr, M, (bw, bh), borderMode=cv2.BORDER_REPLICATE)
+            if random.random() < 0.25 and bw >= 24:
+                scale_d = random.uniform(0.45, 0.75)
+                sm = cv2.resize(bgr, (max(12, int(bw * scale_d)), max(8, int(bh * scale_d))), interpolation=cv2.INTER_LINEAR)
+                bgr = cv2.resize(sm, (bw, bh), interpolation=cv2.INTER_LINEAR)
+            if random.random() < 0.20:
+                k = random.choice([3, 5])
+                kern = np.zeros((k, k), dtype=np.float32)
+                kern[k // 2, :] = 1.0 / k
+                bgr = cv2.filter2D(bgr, -1, kern)
         x = prep_160x48(bgr, is_double=s.get("is_double", False))
         # HWC BGR -> CHW
         x = np.transpose(x, (2, 0, 1)).astype(np.float32)

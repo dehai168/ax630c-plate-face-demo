@@ -235,7 +235,7 @@ def compute_loss(preds, targets, device):
 
         lobj += bce_obj(p[..., 4], tobj) * BALANCE[lvl]
 
-    loss = 0.05 * lbox + 1.0 * lobj + 0.5 * lcls + 0.80 * lkpt
+    loss = 0.05 * lbox + 1.0 * lobj + 0.5 * lcls + 1.50 * lkpt
     return loss, torch.cat([lbox, lobj, lcls, lkpt, loss]).detach()
 
 
@@ -308,11 +308,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base_onnx", required=True)
     ap.add_argument("--det_dir", required=True)
+    ap.add_argument("--extra_det_dir", default="")
     ap.add_argument("--ccpd_dir", default="")
     ap.add_argument("--out_onnx", required=True)
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--batch_size", type=int, default=16)
-    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--freeze_ratio", type=float, default=0.55)
     a = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -328,6 +330,15 @@ def main():
     n_v7 = max(1, int(len(p7) * 0.15))
     val_ls = p11[:n_v11] + p7[:n_v7]
 
+    p12_train, p12_val = [], []
+    if a.extra_det_dir and os.path.exists(os.path.join(a.extra_det_dir, "manifest.json")):
+        with open(os.path.join(a.extra_det_dir, "manifest.json"), "r", encoding="utf-8") as f:
+            e_items = json.load(f)
+        random.shuffle(e_items)
+        n_v12 = max(1, int(len(e_items) * 0.15))
+        p12_val = e_items[:n_v12]
+        p12_train = e_items[n_v12:]
+
     ccpd_train, ccpd_val = [], []
     if a.ccpd_dir and os.path.exists(os.path.join(a.ccpd_dir, "manifest.json")):
         with open(os.path.join(a.ccpd_dir, "manifest.json"), "r", encoding="utf-8") as f:
@@ -336,28 +347,37 @@ def main():
         ccpd_val = c_items[:200]
         ccpd_train = c_items[200:]
 
-    train_items = p11[n_v11:] * 4 + p7[n_v7:] * 2 + ccpd_train
-    print(f"Dataset: train={len(train_items)} (p11x4={len(p11[n_v11:])*4}, p7x2={len(p7[n_v7:])*2}, ccpd={len(ccpd_train)}), val_ls={len(val_ls)}, val_ccpd={len(ccpd_val)}")
+    datasets_tr = [DetPackDataset(a.det_dir, p11[n_v11:] * 4 + p7[n_v7:] * 2, augment=True)]
+    if p12_train:
+        datasets_tr.append(DetPackDataset(a.extra_det_dir, p12_train * 4, augment=True))
+    if ccpd_train:
+        datasets_tr.append(DetPackDataset(a.ccpd_dir, ccpd_train, augment=True))
+    tr_ds = datasets_tr[0] if len(datasets_tr) == 1 else torch.utils.data.ConcatDataset(datasets_tr)
+    print(f"Dataset: train={len(tr_ds)} (p11x4={len(p11[n_v11:])*4}, p7x2={len(p7[n_v7:])*2}, p12x4={len(p12_train)*4}, ccpd={len(ccpd_train)}), val_ls={len(val_ls)}, val_p12={len(p12_val)}, val_ccpd={len(ccpd_val)}")
 
-    tr_loader = DataLoader(DetPackDataset(a.det_dir, train_items, augment=True) if not ccpd_train else
-                           torch.utils.data.ConcatDataset([
-                               DetPackDataset(a.det_dir, p11[n_v11:] * 4 + p7[n_v7:] * 2, augment=True),
-                               DetPackDataset(a.ccpd_dir, ccpd_train, augment=True),
-                           ]),
-                           batch_size=a.batch_size, shuffle=True, num_workers=2, collate_fn=collate_fn)
+    tr_loader = DataLoader(tr_ds, batch_size=a.batch_size, shuffle=True, num_workers=2, collate_fn=collate_fn)
     va_ls_loader = DataLoader(DetPackDataset(a.det_dir, val_ls, augment=False), batch_size=a.batch_size, shuffle=False, num_workers=2, collate_fn=collate_fn)
+    va_p12_loader = DataLoader(DetPackDataset(a.extra_det_dir, p12_val, augment=False), batch_size=a.batch_size, shuffle=False, num_workers=2, collate_fn=collate_fn) if p12_val else None
     va_ccpd_loader = DataLoader(DetPackDataset(a.ccpd_dir, ccpd_val, augment=False), batch_size=a.batch_size, shuffle=False, num_workers=2, collate_fn=collate_fn) if ccpd_val else None
 
     om = onnx.load(a.base_onnx)
     model = convert(om).to(device)
-    rec0, cacc0, kerr0, m0, tot0 = eval_recall(model, va_ls_loader, device)
-    crec0 = eval_recall(model, va_ccpd_loader, device)[0] if va_ccpd_loader else 1.0
-    print(f"Base val_ls: recall={rec0:.4f} ({m0}/{tot0}), layer_acc={cacc0:.4f}, kpt_L1={kerr0:.2f}px | val_ccpd={crec0:.4f}", flush=True)
+    params_all = list(model.parameters())
+    n_freeze = int(len(params_all) * a.freeze_ratio)
+    for i, p in enumerate(params_all):
+        if i < n_freeze:
+            p.requires_grad = False
+    print(f"Froze {n_freeze}/{len(params_all)} backbone parameter tensors (freeze_ratio={a.freeze_ratio})")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
+    rec0, cacc0, kerr0, m0, tot0 = eval_recall(model, va_ls_loader, device)
+    prec0 = eval_recall(model, va_p12_loader, device)[0] if va_p12_loader else 1.0
+    crec0 = eval_recall(model, va_ccpd_loader, device)[0] if va_ccpd_loader else 1.0
+    print(f"Base val_ls={rec0:.4f} ({m0}/{tot0}) layer={cacc0:.4f} kpt_L1={kerr0:.2f}px | val_p12={prec0:.4f} | val_ccpd={crec0:.4f}", flush=True)
+
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.lr * 0.05)
 
-    best_score = 0.5 * rec0 + 0.5 * crec0 + 0.1 * cacc0 - 0.01 * kerr0
+    best_score = 0.4 * rec0 + 0.3 * prec0 + 0.3 * crec0 + 0.1 * cacc0 - 0.02 * kerr0
     best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
 
     for ep in range(1, a.epochs + 1):
@@ -376,9 +396,10 @@ def main():
 
         if ep % 2 == 0 or ep == a.epochs:
             rec, cacc, kerr, m, tot = eval_recall(model, va_ls_loader, device)
+            prec = eval_recall(model, va_p12_loader, device)[0] if va_p12_loader else 1.0
             crec = eval_recall(model, va_ccpd_loader, device)[0] if va_ccpd_loader else 1.0
-            sc = 0.5 * rec + 0.5 * crec + 0.1 * cacc - 0.01 * kerr
-            print(f"Ep {ep:02d}/{a.epochs}: loss={tot_loss/len(tr_loader):.4f} | val_ls={rec:.4f} ({m}/{tot}) layer={cacc:.4f} kpt_L1={kerr:.2f}px | val_ccpd={crec:.4f}", flush=True)
+            sc = 0.4 * rec + 0.3 * prec + 0.3 * crec + 0.1 * cacc - 0.02 * kerr
+            print(f"Ep {ep:02d}/{a.epochs}: loss={tot_loss/len(tr_loader):.4f} | val_ls={rec:.4f} ({m}/{tot}) layer={cacc:.4f} kpt_L1={kerr:.2f}px | val_p12={prec:.4f} | val_ccpd={crec:.4f}", flush=True)
             if sc >= best_score:
                 best_score = sc
                 best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
