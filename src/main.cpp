@@ -33,6 +33,8 @@ static const std::vector<float> kAnchors = {4, 5, 8, 10, 13, 16, 23, 29, 43, 55,
 // ------------------------------------------------------------------ args
 struct Args {
     std::string in, out, face, plate, rec, color, color5, snap_dir, dump, osd_mask, result_json, image_list, out_dir;
+    std::string mode = "image_all";   // v3.0: image_all | video_detect | image_detect | image_attr (hvcfp aligned)
+    bool expand_retry = true;         // v3.0: fmt=0 时自动外扩重裁二次识别
     // 检测/跟踪阈值（v2 默认值；--legacy 恢复 v1 行为）
     float face_thr = 0.45f, face_new_thr = 0.5f, plate_thr = 0.35f, plate_new_thr = 0.45f, nms = 0.45f;
     float plate_buffer = 0.4f, face_buffer = 0.3f;
@@ -113,6 +115,8 @@ static bool parse_kv(const std::string& k0, const std::function<std::string()>& 
     else if (k == "result_json") a.result_json = next();
     else if (k == "image_list") a.image_list = next();
     else if (k == "out_dir") a.out_dir = next();
+    else if (k == "mode") a.mode = next();
+    else if (k == "expand_retry") B(a.expand_retry);
     else if (k == "osd_mask") a.osd_mask = next();
     else if (k == "face_thr") F(a.face_thr);
     else if (k == "face_new_thr") F(a.face_new_thr);
@@ -488,6 +492,7 @@ int main(int argc, char** argv) {
             plate_rec.cfg.expand_x = a.expand_x;
             plate_rec.cfg.expand_y = a.expand_y;
             plate_rec.cfg.prefix_beam = a.rec_prefix_beam;
+            plate_rec.cfg.expand_retry = a.expand_retry;
         }
 
         // ---------- image_list mode (v2.7: native-resolution batch image eval) ----------
@@ -519,7 +524,19 @@ int main(int argc, char** argv) {
                             fd.push_back(d);
                         }
                     }
-                    if (plate_det) {
+                    if (a.mode == "image_attr") {
+                        // v3.0: hvcfp_image_attr 模式 — 输入已是由 720p 映射回主码流(2592x1520)裁剪的车牌图，跳过检测直接识别
+                        ImgPlate item;
+                        item.det.score = 1.0f;
+                        item.det.cls = (H > W * 0.55f) ? 1 : 0;
+                        item.det.box = cv::Rect2f(0.f, 0.f, (float)W, (float)H);
+                        item.det.kps = {{0.f, 0.f}, {(float)(W - 1), 0.f}, {(float)(W - 1), (float)(H - 1)}, {0.f, (float)(H - 1)}};
+                        if (!a.rec.empty()) {
+                            item.rec = plate_rec.recognize(frame, item.det.kps, item.det.cls);
+                            item.fmt = a.strict_format ? strict_plate_format(item.rec.text, a.max_serial_letters) : item.rec.valid_format;
+                        }
+                        ip.push_back(std::move(item));
+                    } else if (plate_det) {
                         auto raw = plate_det->detect(frame, 0.1f, a.nms);
                         if (a.roi_max > 0 && a.roi_zoom > 1.f) {
                             std::vector<const Detection*> seeds;
@@ -587,7 +604,7 @@ int main(int argc, char** argv) {
                         }
                         for (auto& d : pd) {
                             ImgPlate item; item.det = d;
-                            if (!a.rec.empty()) {
+                            if (!a.rec.empty() && a.mode != "image_detect" && a.mode != "video_detect") {
                                 item.rec = plate_rec.recognize(frame, d.kps, d.cls);
                                 item.fmt = a.strict_format ? strict_plate_format(item.rec.text, a.max_serial_letters) : item.rec.valid_format;
                             }
@@ -619,10 +636,22 @@ int main(int argc, char** argv) {
                     js << "    {\"idx\": " << idx << ", \"file\": \"" << json_escape(path) << "\", \"w\": " << W << ", \"h\": " << H << ", \"faces\": " << fd.size() << ", \"plates\": [";
                     for (size_t k = 0; k < ip.size(); ++k) {
                         auto& it = ip[k];
+                        float q_sz = std::min(1.0f, it.det.box.width / 120.f);
+                        float q_score = std::min(1.0f, std::max(0.0f, 0.5f * it.det.score + 0.3f * it.rec.conf + 0.2f * q_sz));
                         js << (k ? ", " : "") << "{\"plate\": \"" << json_escape(it.rec.text) << "\", \"color\": \"" << plate_color_cn(it.rec.color)
+                           << "\", \"color_en\": \"" << plate_color_en(it.rec.color)
                            << "\", \"color_src\": \"" << it.rec.color_src << "\", \"layer\": \"" << (it.rec.layer ? "double" : "single")
+                           << "\", \"style\": \"" << (it.rec.layer ? "two_rows" : "one_row")
+                           << "\", \"carplate_category\": \"" << carplate_category(it.rec.text, it.rec.color, it.rec.layer)
                            << "\", \"det_layer\": \"" << (it.rec.det_layer ? "double" : "single") << "\", \"override\": " << (it.rec.layer_overridden ? 1 : 0)
-                           << ", \"conf\": " << it.rec.conf << ", \"score\": " << it.det.score << ", \"fmt\": " << (it.fmt ? 1 : 0) << "}";
+                           << ", \"conf\": " << it.rec.conf << ", \"score\": " << it.det.score
+                           << ", \"plate_confidence\": " << it.rec.conf << ", \"quality_score\": " << q_score
+                           << ", \"code_result\": \"" << json_escape(it.rec.text)
+                           << "\", \"box\": [" << it.det.box.x << ", " << it.det.box.y << ", " << (it.det.box.x + it.det.box.width) << ", " << (it.det.box.y + it.det.box.height) << "]"
+                           << ", \"rect_4p\": [";
+                        for (size_t j = 0; j < it.det.kps.size(); ++j)
+                            js << (j ? ", " : "") << "[" << it.det.kps[j].x << ", " << it.det.kps[j].y << "]";
+                        js << "], \"fmt\": " << (it.fmt ? 1 : 0) << "}";
                     }
                     js << "]}";
                 }

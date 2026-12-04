@@ -64,8 +64,26 @@ const char* plate_color_cn(int c) {
     return (c >= 0 && c < PC_NUM) ? n[c] : "未知";
 }
 const char* plate_color_en(int c) {
-    static const char* n[] = {"blue", "yellow", "green", "white", "black", "yellowgreen"};
+    static const char* n[] = {"blue", "yellow", "green", "white", "black", "yellow_green"};
     return (c >= 0 && c < PC_NUM) ? n[c] : "unknown";
+}
+
+const char* carplate_category(const std::string& text, int color, int layer) {
+    if (text.empty()) return "unknown";
+    auto has = [&](const char* k) { return text.find(k) != std::string::npos; };
+    if (has("挂")) return "trailer_carplate";
+    if (has("学")) return "coach_carplate";
+    if (text.rfind("WJ", 0) == 0 || has("警")) return "armed_police_carplate";
+    if (has("使")) return "embassy_carplate";
+    if (has("领")) return "consulate_carplate";
+    if (has("港")) return "hongkong_carplate";
+    if (has("澳")) return "macau_carplate";
+    if (has("应急")) return "emergency_carplate";
+    if (color == PC_YELLOWGREEN) return "big_energy_carplate";
+    if (color == PC_GREEN) return (utf8_len(text) == 8) ? "small_energy_carplate" : "tractor_carplate";
+    if (color == PC_YELLOW || layer == 1) return "large_carplate";
+    if (color == PC_BLUE) return "small_carplate";
+    return "unknown";
 }
 
 int utf8_len(const std::string& s) {
@@ -350,11 +368,11 @@ void PlateRecognizer::classify_color(const cv::Mat& rect, int& color, float& con
     }
 }
 
-PlateRecResult PlateRecognizer::recognize(const cv::Mat& frame, const std::vector<cv::Point2f>& kps, int layer,
-                                          double* t_rec, double* t_cls) {
+PlateRecResult PlateRecognizer::recognize_once(const cv::Mat& frame, const std::vector<cv::Point2f>& kps, int layer,
+                                                float ex, float ey, double* t_rec, double* t_cls) {
     Timer tm;
     PlateRecResult r;
-    r.rectified = rectify(frame, kps, cfg.expand_x, cfg.expand_y);
+    r.rectified = rectify(frame, kps, ex, ey);
     if (r.rectified.empty()) return r;
     r.det_layer = layer; r.layer = layer;
     float rect_ar = (float)r.rectified.cols / std::max(1, r.rectified.rows);
@@ -454,6 +472,24 @@ PlateRecResult PlateRecognizer::recognize(const cv::Mat& frame, const std::vecto
     (void)tm;
     if (t_rec) *t_rec = trec;
     if (t_cls) *t_cls = tcls;
+    return r;
+}
+
+PlateRecResult PlateRecognizer::recognize(const cv::Mat& frame, const std::vector<cv::Point2f>& kps, int layer,
+                                          double* t_rec, double* t_cls) {
+    double tr1 = 0, tc1 = 0;
+    PlateRecResult r = recognize_once(frame, kps, layer, cfg.expand_x, cfg.expand_y, &tr1, &tc1);
+    if (!r.valid_format && cfg.expand_retry && (cfg.expand_x < 0.06f || cfg.expand_y < 0.06f)) {
+        double tr2 = 0, tc2 = 0;
+        float ex2 = std::max(cfg.expand_x, 0.065f), ey2 = std::max(cfg.expand_y, 0.065f);
+        PlateRecResult r2 = recognize_once(frame, kps, layer, ex2, ey2, &tr2, &tc2);
+        tr1 += tr2; tc1 += tc2;
+        int n1 = utf8_len(r.text), n2 = utf8_len(r2.text);
+        bool take = r2.valid_format || (!r.valid_format && (n2 > n1 || (n2 == n1 && r2.conf > r.conf + 0.02f)));
+        if (take) r = std::move(r2);
+    }
+    if (t_rec) *t_rec = tr1;
+    if (t_cls) *t_cls = tc1;
     return r;
 }
 

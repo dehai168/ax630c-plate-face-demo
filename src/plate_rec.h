@@ -61,6 +61,8 @@ struct PlateRecConfig {
     bool prefix_beam = true;
     int prefix_beam_width = 32;
     int prefix_top_k = 6;
+    // v3.0: 格式不合法(fmt=0)时自动外扩四角点重裁二次识别（救回大侧视角首尾缺字）
+    bool expand_retry = true;
 };
 
 class PlateRecognizer {
@@ -79,6 +81,8 @@ public:
 private:
     std::pair<std::string, float> run_rec(const cv::Mat& plate);
     std::pair<std::string, float> rec_layer(const cv::Mat& rect, int layer);
+    PlateRecResult recognize_once(const cv::Mat& frame, const std::vector<cv::Point2f>& kps, int layer,
+                                  float ex, float ey, double* t_rec, double* t_cls);
     void classify_color(const cv::Mat& rect, int& color, float& conf);   // 分类网络 + HSV 兜底
     std::unique_ptr<InferEngine> rec_, cls_, cls5_;
     cv::Mat cls5_in_;
@@ -87,6 +91,7 @@ private:
 };
 
 int utf8_len(const std::string& s);
+const char* carplate_category(const std::string& text, int color, int layer);
 // v2.3: 由最终号码 + 颜色得到最终颜色（黄绿规则）；src 输出 rule/cls
 // color: 当前（投票）颜色；cls_color: 分类网络颜色（投票）。大型新能源号码且 cls_color 在 yellowgreen_colors 内 -> 黄绿
 int resolve_plate_color5(const std::string& text, int color, int cls_color, int layer, const PlateRecConfig& cfg, const char** src = nullptr);
