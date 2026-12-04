@@ -136,63 +136,75 @@ def main():
         run(f"git clone --depth 1 https://github.com/Pengfei8324/chinese_license_plate_generator.git {GEN_DIR}")
 
     det_tar = find_file("v29_det_pack.tar")
+    ccpd_cands = glob.glob("/content/drive/MyDrive/**/ccpd_v29_det_pack.tar", recursive=True)
+    ccpd_tar = ccpd_cands[0] if ccpd_cands else ""
     v29_rec_tar = find_file("v29_rec_extra_pack.tar")
     real_tar = find_file("v26_color5_pack.tar")
     cbl_tar = find_file("cblprd_v28_pack.tar")
 
     det_dir = os.path.join(WORK_DIR, "det_pack")
+    ccpd_dir = os.path.join(WORK_DIR, "ccpd_det")
     real_dir = os.path.join(WORK_DIR, "real")
     cbl_dir = os.path.join(WORK_DIR, "cblprd")
     v29_rec_dir = os.path.join(WORK_DIR, "v29_rec")
     merged_extra_dir = os.path.join(WORK_DIR, "merged_extra")
     synth_dir = os.path.join(WORK_DIR, "synth_ga36")
 
-    for d, t in [(det_dir, det_tar), (real_dir, real_tar), (cbl_dir, cbl_tar), (v29_rec_dir, v29_rec_tar)]:
+    packs = [(det_dir, det_tar), (real_dir, real_tar), (cbl_dir, cbl_tar), (v29_rec_dir, v29_rec_tar)]
+    if ccpd_tar:
+        packs.append((ccpd_dir, ccpd_tar))
+    for d, t in packs:
         os.makedirs(d, exist_ok=True)
         if not os.path.exists(os.path.join(d, "manifest.json")):
             run(f'tar -xf "{t}" -C "{d}"')
 
-    # 1. Fine-tune plate_det_y5fu_384x640 -> plate_det_v29.onnx
+    # 1. Fine-tune plate_det_y5fu_384x640 -> plate_det_v29.onnx (with CCPD replay!)
     out_det_onnx = os.path.join(WORK_DIR, "plate_det_v29.onnx")
     if os.environ.get("SKIP_DET", "0") == "1" and os.path.exists(out_det_onnx):
         print("Reusing existing", out_det_onnx, flush=True)
     else:
+        ccpd_arg = f'--ccpd_dir "{ccpd_dir}" ' if ccpd_tar else ""
         run(
             f'python3 "{REPO_DIR}/tools/train_det_v29.py" '
             f'--base_onnx "{REPO_DIR}/models/onnx/plate_det_y5fu_384x640.onnx" '
-            f'--det_dir "{det_dir}" --out_onnx "{out_det_onnx}" '
-            f'--epochs 25 --batch_size 16 --lr 4e-5'
+            f'--det_dir "{det_dir}" {ccpd_arg}--out_onnx "{out_det_onnx}" '
+            f'--epochs 12 --batch_size 16 --lr 3e-5'
         )
     shutil.copy2(out_det_onnx, os.path.join(V29_DRIVE, "plate_det_v29.onnx"))
 
-    # 2. Generate GA36 synth & merge extra real OCR crops, then fine-tune plate_rec_finetune (v2.8) -> plate_rec_v29.onnx
-    if not os.path.exists(os.path.join(synth_dir, "synth_manifest.json")):
-        run(
-            f'python3 "{REPO_DIR}/tools/gen_synth_plates_v28.py" '
-            f'--gen_dir "{GEN_DIR}" --out_dir "{synth_dir}" --per_prov 80 --n_repeat 1500 --n_double 600'
-        )
-    build_merged_extra_rec(cbl_dir, v29_rec_dir, real_dir, merged_extra_dir)
-
+    # 2. Reuse plate_rec_v29.onnx from Drive if already trained, else train
     out_rec_onnx = os.path.join(WORK_DIR, "plate_rec_v29.onnx")
-    if os.environ.get("SKIP_REC", "0") == "1" and os.path.exists(out_rec_onnx):
-        print("Reusing existing", out_rec_onnx, flush=True)
+    drive_rec_onnx = os.path.join(V29_DRIVE, "plate_rec_v29.onnx")
+    if os.environ.get("FORCE_REC", "0") != "1" and os.path.exists(drive_rec_onnx):
+        shutil.copy2(drive_rec_onnx, out_rec_onnx)
+        print("Reused plate_rec_v29.onnx from Drive:", drive_rec_onnx, flush=True)
     else:
+        if not os.path.exists(os.path.join(synth_dir, "synth_manifest.json")):
+            run(
+                f'python3 "{REPO_DIR}/tools/gen_synth_plates_v28.py" '
+                f'--gen_dir "{GEN_DIR}" --out_dir "{synth_dir}" --per_prov 80 --n_repeat 1500 --n_double 600'
+            )
+        build_merged_extra_rec(cbl_dir, v29_rec_dir, real_dir, merged_extra_dir)
         run(
             f'python3 "{REPO_DIR}/tools/train_rec_v27.py" '
             f'--base_onnx "{REPO_DIR}/models/onnx/plate_rec_finetune.onnx" '
             f'--real_dir "{real_dir}" --extra_real_dir "{merged_extra_dir}" --synth_dir "{synth_dir}" '
             f'--out_onnx "{out_rec_onnx}" --epochs 8 --batch_size 128 --lr 2e-5'
         )
-    shutil.copy2(out_rec_onnx, os.path.join(V29_DRIVE, "plate_rec_v29.onnx"))
+        shutil.copy2(out_rec_onnx, drive_rec_onnx)
 
     # 3. Calibration tars & Pulsar2 8.0 Lite
     det_calib = os.path.join(WORK_DIR, "det_calib64.tar")
     make_det_calib_tar(det_dir, det_calib, 64)
 
+    need_rec_quant = any(not os.path.exists(os.path.join(V29_DRIVE, f"plate_rec_v29_{n}.axmodel")) for n in ("npu1", "npu2")) or os.environ.get("FORCE_REC", "0") == "1"
     rec_calib = os.path.join(WORK_DIR, "rec_calib64.tar")
-    with tarfile.open(rec_calib, "w") as tf:
-        for p in sorted(glob.glob(os.path.join(synth_dir, "imgs", "*.jpg")))[:64]:
-            tf.add(p, arcname=os.path.basename(p))
+    if need_rec_quant:
+        if not os.path.exists(os.path.join(synth_dir, "imgs")):
+            run(f'python3 "{REPO_DIR}/tools/gen_synth_plates_v28.py" --gen_dir "{GEN_DIR}" --out_dir "{synth_dir}" --per_prov 5 --n_repeat 10 --n_double 10')
+        with tarfile.open(rec_calib, "w") as tf:
+            for p in sorted(glob.glob(os.path.join(synth_dir, "imgs", "*.jpg")))[:64]:
+                tf.add(p, arcname=os.path.basename(p))
 
     p2_dir = os.path.join(WORK_DIR, "pulsar2")
     if not os.path.exists(p2_dir):
@@ -235,25 +247,29 @@ def main():
         shutil.copy2(dax_p, os.path.join(V29_DRIVE, os.path.basename(dax_p)))
         report[f"det_{npu.lower()}_sha256"] = sha256(dax_p)
 
-        # REC (U16, BGR)
-        cfg_rec = {
-            "model_type": "ONNX", "target_hardware": "AX620E", "npu_mode": npu,
-            "quant": {
-                "input_configs": [{"tensor_name": "data", "calibration_dataset": rec_calib, "calibration_format": "Image",
-                                   "calibration_size": -1, "calibration_mean": [127.5, 127.5, 127.5], "calibration_std": [127.5, 127.5, 127.5]}],
-                "calibration_method": "MinMax", "precision_analysis": True, "precision_analysis_method": "EndToEnd",
-                "layer_configs": [{"start_tensor_names": ["DEFAULT"], "end_tensor_names": ["DEFAULT"], "data_type": "U16"}],
-            },
-            "input_processors": [{"tensor_name": "data", "tensor_format": "BGR", "src_format": "BGR", "src_dtype": "U8", "src_layout": "NHWC"}],
-            "compiler": {"check": 1},
-        }
-        p_cfg = os.path.join(WORK_DIR, f"rec_{npu.lower()}.json")
-        json.dump(cfg_rec, open(p_cfg, "w"), indent=2)
-        od = os.path.join(WORK_DIR, f"out_rec_{npu.lower()}")
-        run(f'"{p2_bin}" build --input "{out_rec_onnx}" --config "{p_cfg}" --output_dir "{od}" --output_name "plate_rec_v29_{npu.lower()}.axmodel"')
-        ax_p = os.path.join(od, f"plate_rec_v29_{npu.lower()}.axmodel")
-        shutil.copy2(ax_p, os.path.join(V29_DRIVE, os.path.basename(ax_p)))
-        report[f"rec_{npu.lower()}_sha256"] = sha256(ax_p)
+        # REC (U16, BGR) - reuse from Drive if already quantized
+        drive_rec_ax = os.path.join(V29_DRIVE, f"plate_rec_v29_{npu.lower()}.axmodel")
+        if not need_rec_quant and os.path.exists(drive_rec_ax):
+            report[f"rec_{npu.lower()}_sha256"] = sha256(drive_rec_ax)
+        else:
+            cfg_rec = {
+                "model_type": "ONNX", "target_hardware": "AX620E", "npu_mode": npu,
+                "quant": {
+                    "input_configs": [{"tensor_name": "data", "calibration_dataset": rec_calib, "calibration_format": "Image",
+                                       "calibration_size": -1, "calibration_mean": [127.5, 127.5, 127.5], "calibration_std": [127.5, 127.5, 127.5]}],
+                    "calibration_method": "MinMax", "precision_analysis": True, "precision_analysis_method": "EndToEnd",
+                    "layer_configs": [{"start_tensor_names": ["DEFAULT"], "end_tensor_names": ["DEFAULT"], "data_type": "U16"}],
+                },
+                "input_processors": [{"tensor_name": "data", "tensor_format": "BGR", "src_format": "BGR", "src_dtype": "U8", "src_layout": "NHWC"}],
+                "compiler": {"check": 1},
+            }
+            p_cfg = os.path.join(WORK_DIR, f"rec_{npu.lower()}.json")
+            json.dump(cfg_rec, open(p_cfg, "w"), indent=2)
+            od = os.path.join(WORK_DIR, f"out_rec_{npu.lower()}")
+            run(f'"{p2_bin}" build --input "{out_rec_onnx}" --config "{p_cfg}" --output_dir "{od}" --output_name "plate_rec_v29_{npu.lower()}.axmodel"')
+            ax_p = os.path.join(od, f"plate_rec_v29_{npu.lower()}.axmodel")
+            shutil.copy2(ax_p, drive_rec_ax)
+            report[f"rec_{npu.lower()}_sha256"] = sha256(ax_p)
 
     report["elapsed_sec"] = round(time.time() - t0, 1)
     rep_p = os.path.join(V29_DRIVE, "v29_report.json")
