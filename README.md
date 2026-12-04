@@ -1,6 +1,6 @@
 # AX630C 人脸与国内车牌全流程识别系统 (`ax630c-plate-face-demo`)
 
-[![Version](https://img.shields.io/badge/release-v2.9-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v3.0-blue.svg)](CHANGELOG.md)
 [![Target](https://img.shields.io/badge/NPU-AX630C%20%2F%20AX620E-green.svg)](#4-快速上手板端部署)
 [![Backend](https://img.shields.io/badge/backend-AXEngine%20%7C%20ONNX%20Runtime-orange.svg)](#5-从源码编译)
 

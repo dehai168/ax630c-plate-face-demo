@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.0 (2026-12-04，第三方 `hvcfp` 接口对齐 + `fmt=0` 扩边重识 + 4MP 广角侧视 OCR 专项增强，AX630C 实板验收通过)
+- **Phase 1：第三方 SDK（`hvcfp V2.0.0`）接口对齐与自适应扩边重识**：
+  - `src/main.cpp`：新增 `--mode image_all | video_detect | image_detect | image_attr`（其中 `image_attr` 支持对 720p→2592×1520 映射裁剪出的单牌小图跳过检测直接识别），并在 `--result_json` 中补齐 `box`、`rect_4p`、`quality_score`、`plate_confidence`、`code_result`、`color_en`、`style`（`one_row`/`two_rows`）及 `carplate_category`（17 类枚举）。
+  - `src/plate_rec.h` / `src/plate_rec.cpp`：新增 `--expand_retry 1`（默认开启），当首次识别 `fmt=0` 时自动以 `expand_x=0.065, expand_y=0.065` 重裁识别一次兜底，救回大侧视角首尾缺字样本（111 张 `error_plate_images` 合法率 `82% → 86%`）。
+- **Phase 2：`plate_rec` v3.0 侧视/模糊/低清增强微调与 U16 量化上线**：
+  - `tools/train_rec_v27.py` / `tools/v30_colab_pipeline.py`：在 `v2.9` 基础上融入 Label Studio `cn_plate_v30_err`（85 张 4MP 广角侧视图 / 101 张真实矫正裁图，4× 加权），加入大倾角透视畸变、水平运动模糊与低分辨率下采样增强，非京省份验证集整牌率由 `91.92%` 提升至 **`93.56%`**；经 Pulsar2 8.0（`U16`，`compiler.check=1` PASS，余弦相似度 `0.99875`）编译上线 `plate_rec_npu1/2.axmodel`（`9007db78…` / `2a6fe853…`）。
+  - 检测端遵循零退化原则，在 229 集（`99.13%`）vs 85 难例集（`94.1%` vs `91.8%`）A/B 消融后保留 `v2.8` 原生 `plate_det_npu1_u16.axmodel`（`tools/train_det_v29.py` 新增 `--freeze_ratio` 冻结 backbone 支持，留待后续多省多色整车大数据集扩充）。
+- **AX630C 实板验收（2026-12-04，`/opt/demo_v30_rc`）**：
+  - **229 张基准测试集**：检出率 **`99.13%`**（227/229）、OCR **`96.51%`**（221/229，检出内 **`97.36%`**）、颜色 **`99.12%`**（226/228）、三项全对 **`96.93%`**（221/228，较 `v2.8` `96.05%` 提升 `+0.88%`）。
+  - **85 张有效 4MP 广角侧视难例集（`cn_plate_v30_err`）**：OCR 整牌率由 `v2.9` 的 `56.5% (48/85)` 大幅提升至 **`76.5% (65/85)`（+20.0%）**，颜色 **`90.6%`**。
+  - **视频模式（`test_video.mp4` 60 帧冒烟）**：`VID_RC=0`，`皖ALJ233` 与 7 条人脸轨迹正常输出。
+
 ## v2.9 (2026-12-04，大型新能源/黄牌大车/警牌 OCR 增量微调 + CCPD 检测消融，AX630C 实板验收通过)
 - **`plate_rec` v2.9 增量微调与 U16 量化上线**：
   - 在 `v2.8`（`CBLPRD-330k` + `GA36`）基础上，融合 Label Studio `cn_plate_v29_det` 新标注的 **292 张**（121 块双层黄牌、81 块挂车、127 块大型新能源黄绿）与 `cn_plate_special` **警牌（2× 均衡加权）**继续微调 `plate_rec`（`val_exact` `78.39% → 92.18%`，非京省份 `65.54% → 92.06%`）。
