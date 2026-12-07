@@ -23,6 +23,9 @@
 #include "filters.h"
 #include "version.h"
 #include "plate_rec.h"
+#ifdef PFD_BACKEND_AX
+#include <ax_sys_api.h>
+#endif
 #include "text_render.h"
 #include "timer.h"
 
@@ -73,6 +76,7 @@ struct Args {
     float face_eye_min = 0.06f;     // 两眼距/框宽下限（极端侧脸/俯视两眼重叠时拒绝）        // 肤色比例下限（0 关闭）
     float face_out_score = 0.6f;   // 输出抓拍要求 track 最高分
     bool legacy = false;
+    bool bench_nv12 = false;       // 模拟 IVPS 已输出 640x384 NV12 CMM 缓冲，实测 detect_nv12 零拷贝耗时
 };
 
 static void usage(const char* p) {
@@ -172,6 +176,7 @@ static bool parse_kv(const std::string& k0, const std::function<std::string()>& 
     else if (k == "face_eye_min") F(a.face_eye_min);
     else if (k == "face_out_score") F(a.face_out_score);
     else if (k == "quiet") a.quiet = true;
+    else if (k == "bench_nv12") a.bench_nv12 = true;
     else if (k == "legacy") {
         a.legacy = true;
         a.face_thr = 0.5f; a.face_new_thr = 0.55f; a.plate_thr = 0.5f; a.plate_new_thr = 0.55f;
@@ -771,6 +776,39 @@ int main(int argc, char** argv) {
         };
 
         cv::Mat frame;
+        // --bench_nv12: 模拟上游 VDEC->IVPS 已在 CMM 准备好 640x384 NV12 帧，测零拷贝 detect_nv12 纯算法耗时
+        struct Nv12Buf {
+            uint64_t phy = 0; void* vir = nullptr; int w = 0, h = 0;
+            std::vector<uint8_t> cpu_buf;
+            void init(int W_, int H_) {
+                w = W_; h = H_;
+                size_t sz = (size_t)w * h * 3 / 2;
+#ifdef PFD_BACKEND_AX
+                if (AX_SYS_MemAlloc((AX_U64*)&phy, &vir, (AX_U32)sz, 128, (const AX_S8*)"bench_nv12") == 0) return;
+#endif
+                cpu_buf.resize(sz); vir = cpu_buf.data(); phy = 0;
+            }
+            void fill_from_bgr(const cv::Mat& bgr, int pad_val) {
+                cv::Mat lb; LetterboxInfo lb_info;
+                letterbox(bgr, lb, w, h, lb_info, pad_val);
+                cv::Mat i420; cv::cvtColor(lb, i420, cv::COLOR_BGR2YUV_I420);
+                size_t yb = (size_t)w * h;
+                uint8_t* dst = (uint8_t*)vir;
+                memcpy(dst, i420.data, yb);
+                const uint8_t* u = i420.data + yb; const uint8_t* v = u + yb / 4;
+                uint8_t* uv = dst + yb;
+                for (size_t i = 0; i < yb / 4; ++i) { uv[2 * i] = u[i]; uv[2 * i + 1] = v[i]; }
+            }
+            void release() {
+#ifdef PFD_BACKEND_AX
+                if (phy && vir) { AX_SYS_MemFree((AX_U64)phy, vir); phy = 0; vir = nullptr; }
+#endif
+            }
+        } nv12_face, nv12_plate;
+        if (a.bench_nv12) {
+            if (face_det && face_det->is_nv12()) nv12_face.init(face_det->input_w(), face_det->input_h());
+            if (plate_det && plate_det->is_nv12()) nv12_plate.init(plate_det->input_w(), plate_det->input_h());
+        }
         int fidx = a.start_frame - 1;
         int processed = 0;
         std::vector<double> win;   // 最近 30 帧算法耗时，用于叠加 FPS
@@ -784,13 +822,19 @@ int main(int argc, char** argv) {
             ++processed;
             std::map<std::string, double> t;
             t["decode"] = ft.lap();
+            if (a.bench_nv12) {
+                if (nv12_face.vir) nv12_face.fill_from_bgr(frame, face_det->pad_value);
+                if (nv12_plate.vir) nv12_plate.fill_from_bgr(frame, plate_det->pad_value);
+            }
             Timer algo;
             // ---------------- face ----------------
             std::vector<Detection> fd;
             std::vector<float> fgeo_score;
             std::vector<STrack*> ftracks;
             if (face_det) {
-                auto raw = face_det->detect(frame, 0.1f /*低分也保留给 ByteTrack 第二阶段*/, a.nms, &t["face_pre"], &t["face_infer"], &t["face_post"]);
+                auto raw = (a.bench_nv12 && nv12_face.vir)
+                    ? face_det->detect_nv12(nv12_face.vir, nv12_face.phy, nv12_face.w, nv12_face.h, W, H, 0.1f, a.nms, &t["face_pre"], &t["face_infer"], &t["face_post"])
+                    : face_det->detect(frame, 0.1f /*低分也保留给 ByteTrack 第二阶段*/, a.nms, &t["face_pre"], &t["face_infer"], &t["face_post"]);
                 for (auto& d : raw) {
                     float g = 0.5f;
                     if (a.face_geom) {
@@ -806,7 +850,9 @@ int main(int argc, char** argv) {
             std::vector<Detection> pd;
             std::vector<char> pd_osd;
             if (plate_det) {
-                auto raw = plate_det->detect(frame, 0.1f, a.nms, &t["plate_pre"], &t["plate_infer"], &t["plate_post"]);
+                auto raw = (a.bench_nv12 && nv12_plate.vir)
+                    ? plate_det->detect_nv12(nv12_plate.vir, nv12_plate.phy, nv12_plate.w, nv12_plate.h, W, H, 0.1f, a.nms, &t["plate_pre"], &t["plate_infer"], &t["plate_post"])
+                    : plate_det->detect(frame, 0.1f, a.nms, &t["plate_pre"], &t["plate_infer"], &t["plate_post"]);
                 // v2.2: ROI 放大二次检测。全图检测把 2592 宽缩到 640（约 1/4），部分车牌（尤其侧向、反光、对比度低）分数只有 0.1~0.4，
                 // 对这类低分候选，在其周围裁 (W/zoom x H/zoom) 的区域再检一次（等效输入分辨率 x zoom），结果与全图检测合并后统一 NMS。
                 if (a.roi_max > 0 && a.roi_zoom > 1.f) {
@@ -1063,6 +1109,8 @@ int main(int argc, char** argv) {
         ids.clear();
         for (auto& kv : plates) ids.push_back(kv.first);
         for (int id : ids) finish_plate(id);
+        nv12_face.release();
+        nv12_plate.release();
         writer.release();
         if (dump) fclose(dump);
 

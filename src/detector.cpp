@@ -98,16 +98,9 @@ void YoloKpDetector::decode(const Tensor& t, int stride, int level, float conf_t
             }
 }
 
-std::vector<Detection> YoloKpDetector::detect(const cv::Mat& bgr, float conf_thr, float nms_thr,
-                                              double* t_pre, double* t_inf, double* t_post) {
-    Timer tm;
-    LetterboxInfo lb;
-    letterbox(bgr, lb_img_, input_w(), input_h(), lb, pad_value);
-    if (t_pre) *t_pre = tm.lap();
-    std::vector<Tensor> outs;
+std::vector<Detection> YoloKpDetector::postprocess(const std::vector<Tensor>& outs, int orig_w, int orig_h,
+                                                   float conf_thr, float nms_thr, const LetterboxInfo& lb) const {
     std::vector<Detection> dets;
-    if (!engine_->run(lb_img_, outs)) return dets;
-    if (t_inf) *t_inf = tm.lap();
     // 输出按特征图大小排序：stride 8,16,32
     std::vector<std::pair<int, const Tensor*>> lv;
     for (auto& o : outs) {
@@ -119,9 +112,42 @@ std::vector<Detection> YoloKpDetector::detect(const cv::Mat& bgr, float conf_thr
     for (int i = 0; i < (int)lv.size() && i < 3; ++i) decode(*lv[i].second, strides[i], i, conf_thr, lb, dets);
     nms(dets, nms_thr);
     // 裁到图像范围内
-    cv::Rect2f img_r(0, 0, (float)bgr.cols, (float)bgr.rows);
+    cv::Rect2f img_r(0, 0, (float)orig_w, (float)orig_h);
     for (auto& d : dets) d.box &= img_r;
     dets.erase(std::remove_if(dets.begin(), dets.end(), [](const Detection& d) { return d.box.area() <= 1.f; }), dets.end());
+    return dets;
+}
+
+std::vector<Detection> YoloKpDetector::detect(const cv::Mat& bgr, float conf_thr, float nms_thr,
+                                              double* t_pre, double* t_inf, double* t_post) {
+    Timer tm;
+    LetterboxInfo lb;
+    letterbox(bgr, lb_img_, input_w(), input_h(), lb, pad_value);
+    if (t_pre) *t_pre = tm.lap();
+    std::vector<Tensor> outs;
+    if (!engine_->run(lb_img_, outs)) return {};
+    if (t_inf) *t_inf = tm.lap();
+    auto dets = postprocess(outs, bgr.cols, bgr.rows, conf_thr, nms_thr, lb);
+    if (t_post) *t_post = tm.lap();
+    return dets;
+}
+
+std::vector<Detection> YoloKpDetector::detect_nv12(const void* nv12_vir, uint64_t nv12_phy,
+                                                   int nv12_w, int nv12_h, int orig_w, int orig_h,
+                                                   float conf_thr, float nms_thr,
+                                                   double* t_pre, double* t_inf, double* t_post) {
+    Timer tm;
+    if (t_pre) *t_pre = 0.0;
+    std::vector<Tensor> outs;
+    if (!engine_->run_nv12(nv12_vir, nv12_phy, nv12_w, nv12_h, outs)) return {};
+    if (t_inf) *t_inf = tm.lap();
+    LetterboxInfo lb;
+    lb.scale = std::min((float)nv12_w / std::max(1, orig_w), (float)nv12_h / std::max(1, orig_h));
+    int nw = (int)std::round(orig_w * lb.scale);
+    int nh = (int)std::round(orig_h * lb.scale);
+    lb.pad_x = (nv12_w - nw) / 2;
+    lb.pad_y = (nv12_h - nh) / 2;
+    auto dets = postprocess(outs, orig_w, orig_h, conf_thr, nms_thr, lb);
     if (t_post) *t_post = tm.lap();
     return dets;
 }

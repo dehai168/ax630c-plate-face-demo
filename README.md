@@ -23,7 +23,7 @@
 | **229 集 · 三项全对（号 + 色 + 层）** | 96.05% (219/228) | **97.37% (222/228)** | 96.93% (221/228) |
 | **85 张 4MP 广角侧视难例 · OCR 整牌率** | — | 56.5% (48/85) | **76.5% (65/85) (+20.0%)** |
 
-> 板端运行耗时：229 张原图直通批测总耗时 `59.6 s`；1280×720 视频流算法平均约 `9 ~ 10.8 FPS`。
+> **NV12 零拷贝实测（AX630C, `PFD_VNPU=1`）**：`229` 张原图直通批测总耗时 `53.3 s`（Det `99.13%` / OCR `96.94%` / Color `99.12%` / All-3 **`97.37%`**）；1280×720 视频流使用 `detect_nv12` CMM 物理地址零拷贝时，全 5 模型纯算法 **`11.48 FPS`**（`87.07 ms`），纯车牌 4 模型达 **`20.00 FPS`**（`49.99 ms`，`face_pre` / `plate_pre` 均为 `0.00 ms`）。详见 [AX630C_BENCHMARK_v3.0.md](docs/AX630C_BENCHMARK_v3.0.md) 与 [AX620Q_BENCHMARK_v3.0.md](docs/AX620Q_BENCHMARK_v3.0.md)。
 
 ### 关键里程碑
 - **`v3.0`**（当前最新）：对齐第三方 `hvcfp` 接口模式（`video_detect` / `image_detect` / `image_attr` / `image_all`）与 JSON 输出字段；新增 `fmt=0` 自适应外扩重识（`--expand_retry 1`）；`plate_rec` 加入侧视透视畸变、运动模糊与低分辨率下采样增强，4MP 广角侧视难例 OCR 提升 **+20.0%**。
@@ -53,12 +53,12 @@
 
 ## 3. 模型清单（`models/`）
 
-所有板端模型均使用 **Pulsar2 8.0**（`--target_hardware AX620E`）分别编译为 **`npu1`** 与 **`npu2`** 两套版本，输入格式为 `NHWC uint8`（均值方差已内嵌）。
+所有板端模型均使用 **Pulsar2 8.0**（`--target_hardware AX620E`）分别编译为 **`npu1`** 与 **`npu2`** 两套版本（均值方差及 `NV12→RGB` 硬件 CSC 已内嵌）：
 
 | 用途 | 板端模型 (`models/axmodel/`) | 浮点 ONNX (`models/onnx/`) | 输入规格 | 量化精度 | 许可来源 |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| 人脸检测 + 5 点 | `face_det_{npu1,npu2}.axmodel` | `face_det_yolov5n_384x640.onnx` | `384×640` RGB | INT8 (U8) | yolov5-face (GPL-3.0) |
-| 车牌检测 + 4 角点 | `plate_det_npu1_u16.axmodel` / `plate_det_{npu1,npu2}.axmodel` | `plate_det_y5fu_384x640.onnx` | `384×640` RGB | U16 (推荐) / INT8 | HyperLPR3 (Apache-2.0) |
+| 人脸检测 + 5 点 | `face_det_{npu1,npu2}.axmodel` | `face_det_yolov5n_384x640.onnx` | `384×640` **NV12 (`YUV420SP`)** | INT8 (U8) | yolov5-face (GPL-3.0) |
+| 车牌检测 + 4 角点 | `plate_det_{npu1,npu2}_u16.axmodel` | `plate_det_y5fu_384x640.onnx` | `384×640` **NV12 (`YUV420SP`)** | U16 (推荐) | HyperLPR3 (Apache-2.0) |
 | 车牌字符识别 (`v3.0`) | `plate_rec_{npu1,npu2}.axmodel` | `plate_rec_finetune.onnx` | `48×160` BGR | 整网 U16 | HyperLPR3 + v3.0 侧视/均衡微调 |
 | 五色分类 (`v2.6`) | `plate_color5_{npu1,npu2}.axmodel` | —（`ColorV3-ReLU6`） | `96×96` BGR | U16+S8 | 本项目自研训练 |
 | 三色分类（判层/兼容） | `plate_cls_{npu1,npu2}.axmodel` | `plate_cls_96x96.onnx` | `96×96` BGR | INT8 (U8) | HyperLPR3 (Apache-2.0) |
@@ -127,22 +127,44 @@ PFD_VNPU=1 LD_LIBRARY_PATH=$PWD/lib:/soc/lib:/opt/lib ./plate_face_demo \
 
 ---
 
-## 5. 嵌入式双流 C++ API 集成示例（720p 检测 → 2592×1520 裁剪识别）
+## 5. 嵌入式双流高性能接入指南（`NV12 + IVPS + CMM` 零拷贝）
 
-上层业务可直接链接 `src/` 下核心模块（[src/detector.h](file:///d:/CodeProjectHub/ax630c-plate-face-demo/src/detector.h)、[src/plate_rec.h](file:///d:/CodeProjectHub/ax630c-plate-face-demo/src/plate_rec.h)、[src/bytetrack.h](file:///d:/CodeProjectHub/ax630c-plate-face-demo/src/bytetrack.h)、[src/filters.h](file:///d:/CodeProjectHub/ax630c-plate-face-demo/src/filters.h)），在 IPC 双码流场景下按如下方式集成：
+针对板端硬件 `VDEC/ISP` 输出 **NV12 (`YUV420SP`)** 的场景，`face_det` 与 `plate_det` 已编译为 **NPU 前端硬件 `YUV420SP→RGB` CSC** 模型（`src_format=YUV420SP, csc_mode=LimitedRange`），C++ 核心库直接提供 CMM 物理地址零拷贝接口 `detect_nv12(...)`。
+
+### 嵌入式接入流程与硬规范（必读）
+
+```text
+[子码流 1280x720 NV12] ─→ IVPS 硬件 Letterbox 缩放 ─→ 640x384 NV12 (CMM 物理地址)
+                                                          └─→ detect_nv12(vir, phy, 640, 384, 1280, 720)  [0 CPU 像素操作]
+                                                                └─→ 检出四角点映射回 2592x1520 主码流
+[主码流 2592x1520 NV12] ─→ IVPS 硬件只 Crop 车牌局部 ROI ─→ ~200x80 BGR 小图 (几 KB)
+                                                          └─→ plate_rec.recognize(crop_bgr, crop_kps, d.cls)
+```
+
+1. **严禁主码流整帧转 BGR**：`2592×1520` 主码流绝不要用 CPU 整帧转 RGB/BGR；拿到 `720p` 检出框后，只用 **IVPS 硬件**对车牌外扩矩形（建议四周各外扩 15%~20%）做局部 **Crop + NV12→BGR** 再送 `plate_rec.recognize()`。
+2. **子码流检测走 `IVPS + detect_nv12` 物理地址零拷贝**：上游 `IVPS` 硬件把 `1280×720 NV12` 按等比 Letterbox（`pad=0` 对齐，居中填充黑边）缩放到 `640×384 NV12`，将 CMM `phyAddr` 直接传入 `detect_nv12()`，可彻底省去 CPU `letterbox` 与 `cvtColor`（AX630C 纯车牌分支达 **`20.00 FPS`**）。
+3. **NPU 运行模式与模型配对**：进程启动前设置 `setenv("PFD_VNPU", "1", 1)`（在 `pfd::backend_global_init()` 之前），并统一加载 `npu1` 系列 `.axmodel`；不要混用 `npu1` 与 `npu2`。
+4. **识别调用节流**：结合 `plate_geometry_ok()` 与跟踪状态（建轨首帧、质量创新高或低分补扫时）触发 `plate_rec.recognize()`，避免对静止车辆每帧重复跑 `plate_rec`（单牌 `~43~46 ms`）。
+
+### C++ API 集成示例
+
+上层业务可直接链接 `src/` 下核心模块（[src/detector.h](file:///d:/CodeProjectHub/ax630c-plate-face-demo/src/detector.h)、[src/plate_rec.h](file:///d:/CodeProjectHub/ax630c-plate-face-demo/src/plate_rec.h)、[src/bytetrack.h](file:///d:/CodeProjectHub/ax630c-plate-face-demo/src/bytetrack.h)、[src/filters.h](file:///d:/CodeProjectHub/ax630c-plate-face-demo/src/filters.h)）：
 
 ```cpp
 #include "detector.h"
 #include "plate_rec.h"
 #include "filters.h"
 
-// 1. 初始化模型（进程启动一次；NPU1 建议设 PFD_VNPU=1）
+// 1. 初始化（进程启动一次；NPU1 须在 backend_global_init() 前设置 PFD_VNPU=1）
+setenv("PFD_VNPU", "1", 1);
+pfd::backend_global_init();
+
 static const std::vector<float> kAnchors = {
     4,5, 8,10, 13,16,  23,29, 43,55, 73,105,  146,217, 231,300, 335,433
 };
 pfd::YoloKpDetector plate_det(4, 2, kAnchors);   // 4 角点, 2 类(单/双层)
 plate_det.pad_value = 0;
-pfd::NormConfig det_norm; det_norm.to_rgb = true; // RGB / 255.0
+pfd::NormConfig det_norm; det_norm.to_rgb = true; // axengine 会自动识别 NV12 模型
 plate_det.load("models/plate_det_npu1_u16.axmodel", det_norm);
 
 pfd::PlateRecognizer plate_rec;
@@ -151,24 +173,29 @@ plate_rec.load("models/plate_rec_npu1.axmodel",
                "models/plate_cls_npu1.axmodel",
                "models/plate_color5_npu1.axmodel");
 
-// 2. 小流 (1280x720) 仅跑检测 + 几何过滤
-cv::Mat sub_720p;   // BGR 1280x720
-cv::Mat main_4mp;   // BGR 2592x1520
-auto dets = plate_det.detect(sub_720p, /*conf=*/0.35f, /*nms=*/0.45f);
+// 2. 子码流 (1280x720) 由 IVPS 硬件 Letterbox 缩放到 640x384 NV12 (CMM 缓冲)
+//    直接传入物理地址 nv12_phy 实现零拷贝推理，返回坐标自动映射回 1280x720
+const int sub_w = 1280, sub_h = 720, main_w = 2592, main_h = 1520;
+auto dets = plate_det.detect_nv12(nv12_vir, nv12_phy, 640, 384, sub_w, sub_h,
+                                  /*conf=*/0.35f, /*nms=*/0.45f);
 
 pfd::PlateGeomConfig pgeo;
-float sx = (float)main_4mp.cols / std::max(1, sub_720p.cols);
-float sy = (float)main_4mp.rows / std::max(1, sub_720p.rows);
+float sx = (float)main_w / sub_w, sy = (float)main_h / sub_h;
 
 for (const auto& d : dets) {
     if (!pfd::plate_geometry_ok(d, pgeo)) continue;
 
-    // 3. 将 720p 四角点映射回 2592x1520 主流，直接透视矫正并识别
-    std::vector<cv::Point2f> kps_4mp;
-    kps_4mp.reserve(4);
-    for (const auto& pt : d.kps) kps_4mp.emplace_back(pt.x * sx, pt.y * sy);
+    // 3. 将 720p 框与四角点映射回 2592x1520 主码流
+    //    在主码流外扩一个局部 ROI (roi_x, roi_y, roi_w, roi_h)，用 IVPS 硬件仅 Crop+转 BGR 这块小图
+    cv::Mat crop_bgr; // 仅 ~200x80 大小，严禁主码流整帧转 BGR
+    int roi_x = 0, roi_y = 0; // 由业务侧按 d.box 外扩 20% 并对齐到主流边界后 IVPS 裁剪得到
 
-    auto rec = plate_rec.recognize(main_4mp, kps_4mp, d.cls);
+    std::vector<cv::Point2f> crop_kps;
+    crop_kps.reserve(4);
+    for (const auto& pt : d.kps)
+        crop_kps.emplace_back(pt.x * sx - roi_x, pt.y * sy - roi_y);
+
+    auto rec = plate_rec.recognize(crop_bgr, crop_kps, d.cls);
     const char* color_en = pfd::plate_color_en(rec.color);
     const char* style    = rec.layer ? "two_rows" : "one_row";
     const char* category = pfd::carplate_category(rec.text, rec.color, rec.layer);
@@ -176,7 +203,7 @@ for (const auto& d : dets) {
 }
 ```
 
-> 若上层业务已自行从 `2592×1520` 主流裁剪出车牌 ROI 小图 `crop_bgr`，可直接传入四角点 `{(0,0),(w-1,0),(w-1,h-1),(0,h-1)}` 调用 `plate_rec.recognize(crop_bgr, crop_kps, is_double)`。
+> **兼容模式**：若上层暂未接 `IVPS` 硬件缩放，仍可直接调用 `plate_det.detect(sub_720p_bgr, 0.35f, 0.45f)`，内部会自动完成 `letterbox + BGR→NV12` 转换并推理。若业务侧已裁好紧贴车牌的 `crop_bgr` 小图，可直接传四角点 `{(0,0),(w-1,0),(w-1,h-1),(0,h-1)}` 调用 `plate_rec.recognize(crop_bgr, crop_kps, is_double)`。
 
 ---
 

@@ -22,15 +22,27 @@
     ],
     "calibration_method": "MinMax",
     "precision_analysis": true,
-    "precision_analysis_method": "EndToEnd"
+    "precision_analysis_method": "EndToEnd",
+    "layer_configs": [
+      {
+        "start_tensor_names": [
+          "DEFAULT"
+        ],
+        "end_tensor_names": [
+          "DEFAULT"
+        ],
+        "data_type": "U16"
+      }
+    ]
   },
   "input_processors": [
     {
       "tensor_name": "images",
       "tensor_format": "RGB",
-      "src_format": "RGB",
+      "src_format": "YUV420SP",
       "src_dtype": "U8",
-      "src_layout": "NHWC"
+      "src_layout": "NHWC",
+      "csc_mode": "LimitedRange"
     }
   ],
   "compiler": {

@@ -1,5 +1,6 @@
 #include "engine.h"
 #include <cstdio>
+#include <opencv2/imgproc.hpp>
 #include <onnxruntime_cxx_api.h>
 
 namespace pfd {
@@ -26,6 +27,14 @@ public:
             return false;
         }
         return true;
+    }
+
+    bool run_nv12(const void* vir, uint64_t /*phy*/, int w, int h, std::vector<Tensor>& outputs) override {
+        if (!vir || w != in_w_ || h != in_h_) return false;
+        cv::Mat nv12(h * 3 / 2, w, CV_8UC1, const_cast<void*>(vir));
+        cv::Mat bgr;
+        cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+        return run(bgr, outputs);
     }
     int input_h() const override { return in_h_; }
     int input_w() const override { return in_w_; }
@@ -66,6 +75,14 @@ public:
             outputs.push_back(t);
         }
         return true;
+    }
+
+    bool run_nv12(const void* vir, uint64_t /*phy*/, int w, int h, std::vector<Tensor>& outputs) override {
+        if (!vir || w != in_w_ || h != in_h_) return false;
+        cv::Mat nv12(h * 3 / 2, w, CV_8UC1, const_cast<void*>(vir));
+        cv::Mat bgr;
+        cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+        return run(bgr, outputs);
     }
 
 private:

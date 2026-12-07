@@ -26,8 +26,14 @@ public:
     virtual bool load(const std::string& path, const NormConfig& norm) = 0;
     virtual int input_h() const = 0;
     virtual int input_w() const = 0;
+    virtual bool is_nv12() const { return false; }
     // img: BGR, uint8, 连续内存，尺寸必须等于 input_w x input_h
     virtual bool run(const cv::Mat& img, std::vector<Tensor>& outputs) = 0;
+    // 直接输入已缩放到 input_w x input_h 的 NV12 帧 (大小 W*H*3/2)。phy != 0 时支持 CMM 物理地址零拷贝
+    virtual bool run_nv12(const void* vir, uint64_t phy, int w, int h, std::vector<Tensor>& outputs) {
+        (void)vir; (void)phy; (void)w; (void)h; (void)outputs;
+        return false;
+    }
     virtual std::string backend() const = 0;
 };
 

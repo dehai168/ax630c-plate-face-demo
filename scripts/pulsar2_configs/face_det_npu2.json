@@ -28,9 +28,10 @@
     {
       "tensor_name": "images",
       "tensor_format": "RGB",
-      "src_format": "RGB",
+      "src_format": "YUV420SP",
       "src_dtype": "U8",
-      "src_layout": "NHWC"
+      "src_layout": "NHWC",
+      "csc_mode": "LimitedRange"
     }
   ],
   "compiler": {
